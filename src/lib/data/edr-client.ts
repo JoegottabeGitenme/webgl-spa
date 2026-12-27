@@ -17,6 +17,7 @@ import { renormalizeToGlobalScale } from '../tiles/parameter-scales';
 import { mapMissing, resolveStepInputs, valueAt, type StepSeries, type ValueSeries } from './missing';
 import { parseVerticalExtent, type VerticalExtent } from './vertical-extent';
 import { buildAreaQueryParams } from './area-request';
+import { fetchIfNdfdEnabled, type WeatherModel } from './weather-models';
 
 // Re-export config functions for convenience
 export { getEdrBaseUrl, setEdrBaseUrl, getEdrApiKey, setEdrApiKey, getDefaultEdrUrl, getEdrDepth, setEdrDepth, getDefaultDepth } from './edr-config';
@@ -1382,54 +1383,18 @@ export async function fetchPaintingForecast(
 
 export type MowStatus = 'great' | 'good' | 'marginal' | 'poor' | 'bad' | 'night' | 'unavailable';
 
-// Weather model identifier
-export type WeatherModel = 'hrrr' | 'gfs' | 'nbm' | 'ndfd';
-
-// Model metadata for UI display
-export interface ModelInfo {
-  id: WeatherModel;
-  name: string;
-  resolution: string;
-  description: string;
-  color: string;
-  maxHoursAhead: number;
-}
-
-// Model configuration
-export const WEATHER_MODELS: Record<WeatherModel, ModelInfo> = {
-  hrrr: {
-    id: 'hrrr',
-    name: 'HRRR',
-    resolution: '3km',
-    description: 'High-Resolution Rapid Refresh',
-    color: '#3b82f6', // Blue
-    maxHoursAhead: 18,
-  },
-  gfs: {
-    id: 'gfs',
-    name: 'GFS',
-    resolution: '22km',
-    description: 'Global Forecast System',
-    color: '#22c55e', // Green
-    maxHoursAhead: 120,
-  },
-  nbm: {
-    id: 'nbm',
-    name: 'NBM',
-    resolution: '2.5km',
-    description: 'National Blend of Models',
-    color: '#8b5cf6', // Purple
-    maxHoursAhead: 72,
-  },
-  ndfd: {
-    id: 'ndfd',
-    name: 'NDFD',
-    resolution: '2.5km',
-    description: 'National Digital Forecast Database (Official NWS)',
-    color: '#f97316', // Orange
-    maxHoursAhead: 168,
-  },
-};
+// Weather model identifiers, their UI metadata and which of them are offered
+// live in weather-models.ts. WEATHER_MODELS lists only the offered ones: NDFD
+// is hidden while NDFD_OPTION_ENABLED is false (its collections are disabled
+// on the server).
+export {
+  ALL_WEATHER_MODELS,
+  NDFD_OPTION_ENABLED,
+  WEATHER_MODELS,
+  isWeatherModelOffered,
+  type ModelInfo,
+  type WeatherModel,
+} from './weather-models';
 
 export interface MowScores {
   precipitation: number;  // 0-100 (weight: 35%)
@@ -2741,7 +2706,8 @@ export async function fetchMultiModelMowingData(
     fetchMowingConditions(lat, lng),
     fetchGFSMowingData(lat, lng, 120),
     fetchNBMMowingData(lat, lng, 72),
-    fetchNDFDMowingData(lat, lng, 168),
+    // Not requested while NDFD_OPTION_ENABLED is false (collections disabled on the server)
+    fetchIfNdfdEnabled(() => fetchNDFDMowingData(lat, lng, 168)),
   ]);
   
   const hrrr = hrrrResult.status === 'fulfilled' ? hrrrResult.value : [];
@@ -3866,7 +3832,8 @@ export async function fetchMultiModelPaintingData(
     fetchHRRRPaintingData(lat, lng),
     fetchGFSPaintingData(lat, lng, 120),
     fetchNBMPaintingData(lat, lng, 72),
-    fetchNDFDPaintingData(lat, lng, 168),
+    // Not requested while NDFD_OPTION_ENABLED is false (collections disabled on the server)
+    fetchIfNdfdEnabled(() => fetchNDFDPaintingData(lat, lng, 168)),
   ]);
 
   const hrrr = hrrrResult.status === 'fulfilled' ? hrrrResult.value : [];
