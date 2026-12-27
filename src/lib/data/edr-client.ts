@@ -704,7 +704,8 @@ function dataTileToCachedTile(
       grayscaleData,
       dataTile.metadata.min,
       dataTile.metadata.max,
-      parameter
+      parameter,
+      dataTile.metadata.units
     );
   }
   

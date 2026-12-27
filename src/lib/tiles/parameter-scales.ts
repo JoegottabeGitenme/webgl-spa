@@ -45,10 +45,14 @@ export const PARAMETER_SCALES: Record<string, ParameterScale> = {
     name: 'Accumulated Precipitation',
   },
   
-  // Precipitation Rate (mm/hr)
+  // Precipitation Rate, displayed in mm/hr.
+  // The server serves PRATE in kg/m^2/s (numerically mm/s) with valid_range
+  // 0..0.05 (config/models/hrrr.yaml, config/edr/hrrr.yaml), i.e. 0..180 mm/hr.
+  // Tile values are converted with unitConversionFactor() before they are
+  // mapped onto this scale (see renormalizeToGlobalScale).
   PRATE: {
     min: 0,
-    max: 50,    // 50mm/hr is very heavy
+    max: 180,   // 0.05 kg/m^2/s * 3600 s/hr
     unit: 'mm/hr',
     name: 'Precipitation Rate',
   },
@@ -226,23 +230,71 @@ export function dataValueToGrayscale(value: number, parameter: string): number {
 }
 
 /**
+ * Canonical spelling of a unit string, so that "kg/m^2/s", "kg m-2 s-1" and
+ * "kg/m²/s" compare equal.
+ */
+export function normalizeUnitString(units: string): string {
+  return units
+    .trim()
+    .toLowerCase()
+    .replace(/²/g, '2')
+    .replace(/\^|\*\*/g, '')
+    .replace(/\s+/g, '')
+    .replace(/kgm-2s-1/g, 'kg/m2/s')
+    .replace(/\/h(ou)?r?$/, '/hr');
+}
+
+/**
+ * Multiplicative conversions from a unit the server sends (X-EDR-Units,
+ * normalized with normalizeUnitString) to the unit a scale is defined in.
+ */
+const UNIT_FACTORS: Record<string, Record<string, number>> = {
+  'mm/hr': {
+    'kg/m2/s': 3600, // 1 kg/m^2 of water = 1 mm depth
+    'mm/s': 3600,
+    'kg/m2/hr': 1,
+  },
+};
+
+/**
+ * Factor that converts a value in `sourceUnits` (as reported by the server)
+ * into `scaleUnit`. Returns 1 when the units already match, or when no
+ * conversion is known (the value is then assumed to be in the scale's unit).
+ */
+export function unitConversionFactor(sourceUnits: string | undefined | null, scaleUnit: string): number {
+  if (!sourceUnits) return 1;
+  const source = normalizeUnitString(sourceUnits);
+  const target = normalizeUnitString(scaleUnit);
+  if (source === target) return 1;
+  return UNIT_FACTORS[target]?.[source] ?? 1;
+}
+
+/**
  * Renormalize tile grayscale data from tile-local range to global fixed scale.
  * This ensures consistent coloring across tiles with different min/max values.
+ *
+ * `tileMin`/`tileMax` are in the server's units (`tileUnits`, the X-EDR-Units
+ * header); they are converted to the scale's unit first, so a server that
+ * serves PRATE in kg/m^2/s lands correctly on the mm/hr scale.
  */
 export function renormalizeToGlobalScale(
   grayscaleData: Uint8ClampedArray,
   tileMin: number,
   tileMax: number,
-  parameter: string
+  parameter: string,
+  tileUnits?: string
 ): Uint8ClampedArray {
   const result = new Uint8ClampedArray(grayscaleData.length);
   const scale = getParameterScale(parameter);
+  const factor = unitConversionFactor(tileUnits, scale.unit);
+  tileMin *= factor;
+  tileMax *= factor;
   
   for (let i = 0; i < grayscaleData.length; i += 4) {
     // Get grayscale value (assuming R=G=B)
     const localGrayscale = grayscaleData[i];
     
-    // Convert to actual data value using tile's local range
+    // Convert to actual data value (in the scale's unit) using tile's local range
     const dataValue = tileMin + (localGrayscale / 255) * (tileMax - tileMin);
     
     // Convert to grayscale using global fixed scale
