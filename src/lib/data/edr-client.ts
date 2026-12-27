@@ -16,6 +16,7 @@ import { type CachedTile, type TileCache } from '../tiles/TileCache';
 import { renormalizeToGlobalScale } from '../tiles/parameter-scales';
 import { mapMissing, resolveStepInputs, valueAt, type StepSeries, type ValueSeries } from './missing';
 import { parseVerticalExtent, type VerticalExtent } from './vertical-extent';
+import { buildAreaQueryParams } from './area-request';
 
 // Re-export config functions for convenience
 export { getEdrBaseUrl, setEdrBaseUrl, getEdrApiKey, setEdrApiKey, getDefaultEdrUrl, getEdrDepth, setEdrDepth, getDefaultDepth } from './edr-config';
@@ -529,45 +530,16 @@ function mercatorToLngLat(x: number, y: number): [number, number] {
  * Build the EDR area query URL with POLYGON coordinates
  * Note: The server expects coordinates in lng/lat degrees regardless of output CRS.
  * The CRS parameter only affects the output projection of the returned image.
+ *
+ * The request carries crop=true (see area-request.ts): a projected grid (HRRR)
+ * is cut to the polygon's box instead of answering with its whole domain. The
+ * image is positioned by the X-EDR-BBox the server returns (parseEdrHeaders),
+ * not by the polygon built here.
  */
 function buildEdrUrl(options: ResolvedFetchOptions): string {
-  const { collection, parameter, width, height, bbox, crs, datetime, z } = options;
+  const params = buildAreaQueryParams(options, getEdrDepth());
 
-  // Always use lng/lat order (CRS:84 style) - server expects degrees for input
-  const polygon = `POLYGON((${bbox.west} ${bbox.south},${bbox.east} ${bbox.south},${bbox.east} ${bbox.north},${bbox.west} ${bbox.north},${bbox.west} ${bbox.south}))`;
-
-  const params = new URLSearchParams({
-    coords: polygon,
-    "parameter-name": parameter,
-    f: "png",
-    crs: crs,
-  });
-
-  // Add depth parameter if configured (some servers don't support it)
-  const depth = getEdrDepth();
-  if (depth !== null) {
-    params.append("depth", depth);
-  }
-
-  // Only include width/height if specified - otherwise server returns native grid resolution
-  if (width !== undefined) {
-    params.append("width", width.toString());
-  }
-  if (height !== undefined) {
-    params.append("height", height.toString());
-  }
-
-  // Add datetime if specified
-  if (datetime) {
-    params.append("datetime", datetime);
-  }
-
-  // Add vertical level if specified (e.g., pressure in hPa for isobaric data)
-  if (z !== undefined) {
-    params.append("z", z.toString());
-  }
-
-  return `${getEdrBaseUrl()}/edr/collections/${collection}/area?${params.toString()}`;
+  return `${getEdrBaseUrl()}/edr/collections/${options.collection}/area?${params.toString()}`;
 }
 
 /**
