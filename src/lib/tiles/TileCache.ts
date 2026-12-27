@@ -5,7 +5,7 @@
  * Tiles are keyed by z/x/y/collection/parameter/datetime.
  */
 
-import { tileKey, type TileCoord } from './tile-utils';
+import { parseTileKey, tileKey, type TileCoord } from './tile-utils';
 
 export interface CachedTile {
   /** Grayscale RGBA data (R=G=B=value, A=255) */
@@ -146,11 +146,14 @@ export class TileCache {
 
   /**
    * Clear all tiles for a specific parameter.
+   * The parameter is compared with the key's parameter component as a whole:
+   * "RH" clears RH tiles, not those of a collection or another parameter that
+   * merely contains or is named like it.
    */
   clearParameter(parameter: string): void {
     const keysToDelete: string[] = [];
     for (const key of this.cache.keys()) {
-      if (key.includes(`/${parameter}/`) || key.endsWith(`/${parameter}`)) {
+      if (parseTileKey(key)?.parameter === parameter) {
         keysToDelete.push(key);
       }
     }
@@ -202,6 +205,10 @@ export class TileCache {
 
   /**
    * Get all cached tiles matching a filter.
+   * Each filter field is compared with the matching key component as a whole
+   * (never as a substring of the key): parameter "RH" does not match "RHUM" or
+   * a collection named "...-RH-...", collection "gfs" does not match
+   * "gfs-height-agl".
    */
   getMatchingTiles(
     filter: {
@@ -214,22 +221,22 @@ export class TileCache {
     const result = new Map<string, CachedTile>();
 
     for (const [key, tile] of this.cache.entries()) {
+      const parts = parseTileKey(key);
+      if (!parts) continue;
+
       let matches = true;
 
-      if (filter.collection && !key.includes(filter.collection)) {
+      if (filter.collection && parts.collection !== filter.collection) {
         matches = false;
       }
-      if (filter.parameter && !key.includes(filter.parameter)) {
+      if (filter.parameter && parts.parameter !== filter.parameter) {
         matches = false;
       }
-      if (filter.datetime && !key.includes(filter.datetime)) {
+      if (filter.datetime && parts.datetime !== filter.datetime) {
         matches = false;
       }
-      if (filter.z !== undefined) {
-        const zMatch = key.match(/^(\d+)\//);
-        if (!zMatch || parseInt(zMatch[1]) !== filter.z) {
-          matches = false;
-        }
+      if (filter.z !== undefined && parts.z !== filter.z) {
+        matches = false;
       }
 
       if (matches) {

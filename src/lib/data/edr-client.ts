@@ -18,6 +18,12 @@ import { mapMissing, resolveStepInputs, valueAt, type StepSeries, type ValueSeri
 import { parseVerticalExtent, type VerticalExtent } from './vertical-extent';
 import { buildAreaQueryParams } from './area-request';
 import { fetchIfNdfdEnabled, type WeatherModel } from './weather-models';
+import { parseEdrHeaders } from './edr-headers';
+import {
+  mergeCoverageJSONResponses,
+  splitTimeRangeIntoChunks,
+  type CoverageJSONResponse,
+} from './coverage-chunks';
 
 // Re-export config functions for convenience
 export { getEdrBaseUrl, setEdrBaseUrl, getEdrApiKey, setEdrApiKey, getDefaultEdrUrl, getEdrDepth, setEdrDepth, getDefaultDepth } from './edr-config';
@@ -53,99 +59,8 @@ export const INTERPOLATION_CONFIG = {
   chunkHours: 6,  // Hours per chunk (6 hours * 6 steps/hour = 36 steps, well under limit)
 };
 
-/**
- * CoverageJSON response type for EDR API.
- * Used for type-safe access to weather data responses.
- */
-interface CoverageJSONResponse {
-  type?: string;
-  domain?: {
-    type?: string;
-    domainType?: string;
-    axes?: {
-      t?: { values?: string[] };
-      x?: { values?: number[] };
-      y?: { values?: number[] };
-    };
-  };
-  ranges?: Record<string, {
-    type?: string;
-    dataType?: string;
-    values?: number[];
-    shape?: number[];
-  }>;
-}
-
-/**
- * Split a time range into chunks to avoid exceeding API time step limits.
- * The API has a limit of 350 time steps per request. With 10-minute intervals,
- * that's about 58 hours. We use 6-hour chunks to be safe.
- * 
- * @param startTime - ISO 8601 start time
- * @param endTime - ISO 8601 end time
- * @returns Array of [chunkStart, chunkEnd] tuples
- */
-function splitTimeRangeIntoChunks(startTime: string, endTime: string): [string, string][] {
-  const chunks: [string, string][] = [];
-  const start = new Date(startTime);
-  const end = new Date(endTime);
-  const chunkMs = INTERPOLATION_CONFIG.chunkHours * 60 * 60 * 1000;
-  
-  let chunkStart = start;
-  while (chunkStart < end) {
-    const chunkEnd = new Date(Math.min(chunkStart.getTime() + chunkMs, end.getTime()));
-    chunks.push([chunkStart.toISOString(), chunkEnd.toISOString()]);
-    chunkStart = chunkEnd;
-  }
-  
-  return chunks;
-}
-
-/**
- * Merge CoverageJSON responses from multiple chunks.
- * Concatenates timestamp arrays and value arrays from each chunk.
- * 
- * @param responses - Array of CoverageJSON response objects
- * @returns Merged response with all timestamps and values
- */
-function mergeCoverageJSONResponses(responses: CoverageJSONResponse[]): CoverageJSONResponse {
-  if (responses.length === 0) return {};
-  if (responses.length === 1) return responses[0];
-  
-  // Start with a deep copy of the first response structure
-  const merged: CoverageJSONResponse = JSON.parse(JSON.stringify(responses[0]));
-  
-  // Merge timestamps
-  if (merged.domain?.axes?.t?.values) {
-    for (let i = 1; i < responses.length; i++) {
-      const respT = responses[i].domain?.axes?.t?.values;
-      if (respT) {
-        merged.domain.axes.t.values = merged.domain.axes.t.values.concat(respT);
-      }
-    }
-  }
-  
-  // Merge range values for each parameter
-  if (merged.ranges) {
-    for (const paramName of Object.keys(merged.ranges)) {
-      const param = merged.ranges[paramName];
-      if (param?.values) {
-        for (let i = 1; i < responses.length; i++) {
-          const respParam = responses[i].ranges?.[paramName];
-          if (respParam?.values) {
-            param.values = param.values.concat(respParam.values);
-          }
-        }
-        // Update shape if present
-        if (param.shape) {
-          param.shape = [param.values.length];
-        }
-      }
-    }
-  }
-  
-  return merged;
-}
+// CoverageJSON response type, time-range chunking and chunk merging live in
+// coverage-chunks.ts (merging keeps a chunk-boundary instant once).
 
 /**
  * Fetch CoverageJSON data with automatic chunking for large time ranges.
@@ -170,7 +85,7 @@ async function fetchWithChunking(
   }
 
   const [startTime, endTime] = datetimeParam.split('/');
-  const chunks = splitTimeRangeIntoChunks(startTime, endTime);
+  const chunks = splitTimeRangeIntoChunks(startTime, endTime, INTERPOLATION_CONFIG.chunkHours);
 
   // If only one chunk, fetch directly
   if (chunks.length === 1) {
@@ -415,65 +330,8 @@ export interface FetchTileOptions {
   z?: number; // Vertical level (e.g., pressure in hPa for isobaric data)
 }
 
-/**
- * Parse EDR-specific headers from response
- */
-function parseEdrHeaders(headers: Headers): TileMetadata {
-  const getHeader = (name: string): string => {
-    const value = headers.get(name);
-    if (!value) {
-      throw new Error(`Missing required header: ${name}`);
-    }
-    return value;
-  };
-
-  const getNumericHeader = (name: string): number => {
-    const value = parseFloat(getHeader(name));
-    if (isNaN(value)) {
-      throw new Error(`Invalid numeric header: ${name}`);
-    }
-    return value;
-  };
-
-  const bboxStr = getHeader("x-edr-bbox");
-  const bboxParts = bboxStr.split(",").map(Number);
-  if (bboxParts.length !== 4 || bboxParts.some(isNaN)) {
-    throw new Error(`Invalid bbox header: ${bboxStr}`);
-  }
-
-  const responseCrs = headers.get("x-edr-crs") ?? "CRS:84";
-
-  // Parse bbox - server appears to always return [west, south, east, north] in degrees
-  // regardless of requested CRS (CRS only affects image projection)
-  let [west, south, east, north] = bboxParts;
-
-  // Check if values look like meters (EPSG:3857) - if any coordinate > 360, it's meters
-  const looksLikeMeters = bboxParts.some(v => Math.abs(v) > 360);
-  if (looksLikeMeters) {
-    // Convert from meters to degrees
-    const [minX, minY, maxX, maxY] = bboxParts;
-    [west, south] = mercatorToLngLat(minX, minY);
-    [east, north] = mercatorToLngLat(maxX, maxY);
-    console.log(`Converted bbox from meters: [${minX}, ${minY}, ${maxX}, ${maxY}] -> [${west}, ${south}, ${east}, ${north}]`);
-  }
-
-  // Normalize longitudes from 0-360 to -180 to 180 range for web map compatibility
-  if (west > 180) west -= 360;
-  if (east > 180) east -= 360;
-
-  return {
-    encoding: getHeader("x-edr-encoding"),
-    min: getNumericHeader("x-edr-min"),
-    max: getNumericHeader("x-edr-max"),
-    units: getHeader("x-edr-units"),
-    bbox: [west, south, east, north] as [number, number, number, number],
-    width: getNumericHeader("x-edr-width"),
-    height: getNumericHeader("x-edr-height"),
-    parameter: getHeader("x-edr-parameter"),
-    crs: responseCrs,
-    datetime: headers.get("x-edr-datetime") ?? undefined,
-  };
-}
+// The response headers of a PNG tile are read by parseEdrHeaders (edr-headers.ts):
+// the valid time comes from X-EDR-Valid-Time, X-EDR-CRS is optional.
 
 /**
  * Load image from blob
@@ -516,15 +374,6 @@ function lngLatToMercator(lng: number, lat: number): [number, number] {
   const x = lng * 20037508.34 / 180;
   const y = Math.log(Math.tan((90 + lat) * Math.PI / 360)) / (Math.PI / 180);
   return [x, y * 20037508.34 / 180];
-}
-
-/**
- * Convert Web Mercator (EPSG:3857) coordinates in meters to lat/lng
- */
-function mercatorToLngLat(x: number, y: number): [number, number] {
-  const lng = x * 180 / 20037508.34;
-  const lat = Math.atan(Math.exp(y * Math.PI / 20037508.34)) * 360 / Math.PI - 90;
-  return [lng, lat];
 }
 
 /**
@@ -1043,7 +892,11 @@ export async function fetchPointForecast(
   // First get available timestamps from GFS
   const metadata = await fetchCollectionMetadata('gfs-height-agl');
   
-  // Select timestamps starting from now
+  // Select timestamps starting from now.
+  // NOTE (WX-150, left as is on purpose): `now` is this machine's clock, not the
+  // server's. With clock skew (a client clock that runs behind) the first step
+  // kept here can already be in the past, and one that runs ahead drops a step
+  // that is still current. The server sends no time of its own to compare with.
   const now = new Date();
   const availableTimestamps = metadata.availableTimestamps.filter(t => {
     return new Date(t) >= now;

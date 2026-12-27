@@ -178,6 +178,41 @@ export function tileKey(
   return parts.join('/');
 }
 
+/** The components of a key made by tileKey. */
+export interface TileKeyParts {
+  z: number;
+  x: number;
+  y: number;
+  collection?: string;
+  parameter?: string;
+  datetime?: string;
+}
+
+/**
+ * Split a cache key made by tileKey back into its components:
+ * `z/x/y/collection/parameter/datetime`, the last one optional. Cache keys are
+ * always built with a collection and a parameter (TileCache, fetchTiles), so
+ * the fourth component is the collection and the fifth the parameter.
+ * Returns null for a string that is not such a key.
+ */
+export function parseTileKey(key: string): TileKeyParts | null {
+  const parts = key.split('/');
+  if (parts.length < 3) return null;
+
+  const [z, x, y] = parts.slice(0, 3).map(p => (/^\d+$/.test(p) ? parseInt(p, 10) : NaN));
+  if (Number.isNaN(z) || Number.isNaN(x) || Number.isNaN(y)) return null;
+
+  return {
+    z,
+    x,
+    y,
+    collection: parts[3] || undefined,
+    parameter: parts[4] || undefined,
+    // An ISO instant has no '/', but keep anything after the parameter together
+    datetime: parts.length > 5 ? parts.slice(5).join('/') : undefined,
+  };
+}
+
 /**
  * Calculate the combined bounding box of multiple tiles in WGS84.
  */
