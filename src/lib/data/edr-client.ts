@@ -15,6 +15,7 @@ import {
 import { type CachedTile, type TileCache } from '../tiles/TileCache';
 import { renormalizeToGlobalScale } from '../tiles/parameter-scales';
 import { mapMissing, resolveStepInputs, valueAt, type StepSeries, type ValueSeries } from './missing';
+import { parseVerticalExtent, type VerticalExtent } from './vertical-extent';
 
 // Re-export config functions for convenience
 export { getEdrBaseUrl, setEdrBaseUrl, getEdrApiKey, setEdrApiKey, getDefaultEdrUrl, getEdrDepth, setEdrDepth, getDefaultDepth } from './edr-config';
@@ -342,12 +343,9 @@ export interface CollectionMetadata {
 
 /**
  * Vertical extent info for collections with pressure/height levels
+ * (see vertical-extent.ts for the two server contracts it is read from)
  */
-export interface VerticalExtent {
-  values: number[];  // Available vertical levels (e.g., pressure in hPa)
-  vrs?: string;      // Vertical reference system (e.g., "EPSG:5801" for pressure)
-  units?: string;    // Units label (e.g., "hPa", "m")
-}
+export type { VerticalExtent } from './vertical-extent';
 
 /**
  * Summary info for a collection (from /edr/collections list)
@@ -378,17 +376,9 @@ export async function fetchCollections(): Promise<CollectionSummary[]> {
 
   // OGC EDR collections response has a "collections" array
   const collections: CollectionSummary[] = (data.collections ?? []).map((c: any) => {
-    // Extract vertical extent if present
-    const vertical = c.extent?.vertical;
-    let verticalExtent: VerticalExtent | undefined;
-
-    if (vertical?.values && vertical.values.length > 0) {
-      verticalExtent = {
-        values: vertical.values.map((v: any) => typeof v === 'number' ? v : parseFloat(v)),
-        vrs: vertical.vrs,
-        units: vertical.vrs === 'EPSG:5801' ? 'hPa' : vertical.vrs === 'EPSG:5703' ? 'm' : undefined,
-      };
-    }
+    // Extract vertical extent if present. Levels are strings and the unit is in
+    // `unit` on current servers; numbers with a bare-unit `vrs` on old ones.
+    const verticalExtent: VerticalExtent | undefined = parseVerticalExtent(c.extent?.vertical);
 
     return {
       id: c.id,

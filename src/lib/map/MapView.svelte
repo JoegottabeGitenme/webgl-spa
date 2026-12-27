@@ -5845,7 +5845,7 @@
   {#if currentVerticalExtent && !compact}
     <div class="map-view__vertical-slider">
       <div class="map-view__vertical-label">
-        {currentVerticalExtent.units ?? 'hPa'}
+        {currentVerticalExtent.units ?? ''}
       </div>
       <input
         type="range"
@@ -5859,7 +5859,7 @@
           handleVerticalLevelChange(currentVerticalExtent!.values[idx]);
         }}
         orient="vertical"
-        title={`Vertical level: ${selectedVerticalLevel ?? currentVerticalExtent.values[0]} ${currentVerticalExtent.units ?? 'hPa'}`}
+        title={`Vertical level: ${selectedVerticalLevel ?? currentVerticalExtent.values[0]} ${currentVerticalExtent.units ?? ''}`.trim()}
       />
       <div class="map-view__vertical-value">
         {selectedVerticalLevel ?? currentVerticalExtent.values[0]}
