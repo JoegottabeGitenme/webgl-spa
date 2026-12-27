@@ -14,6 +14,7 @@ import {
 } from '../tiles/tile-utils';
 import { type CachedTile, type TileCache } from '../tiles/TileCache';
 import { renormalizeToGlobalScale } from '../tiles/parameter-scales';
+import { mapMissing, resolveStepInputs, valueAt, type StepSeries, type ValueSeries } from './missing';
 
 // Re-export config functions for convenience
 export { getEdrBaseUrl, setEdrBaseUrl, getEdrApiKey, setEdrApiKey, getDefaultEdrUrl, getEdrDepth, setEdrDepth, getDefaultDepth } from './edr-config';
@@ -965,26 +966,31 @@ export function selectAnimationTimestamps(
 // POINT FORECAST QUERIES
 // ============================================================
 
+/**
+ * Forecast at a point. A field is null when the server returned no value for
+ * it at that time (past the model horizon, nodata cell, failed request) -
+ * it is never filled with a default.
+ */
 export interface PointForecast {
   datetime: string;
   // Temperature
-  temperatureK: number;   // Kelvin (raw from API)
-  temperatureF: number;   // Fahrenheit
-  temperatureC: number;   // Celsius
+  temperatureK: number | null;   // Kelvin (raw from API)
+  temperatureF: number | null;   // Fahrenheit
+  temperatureC: number | null;   // Celsius
   // Humidity & Dewpoint
-  relativeHumidity: number;  // Percentage (0-100)
-  dewpointF: number;         // Fahrenheit
-  dewpointC: number;         // Celsius
+  relativeHumidity: number | null;  // Percentage (0-100)
+  dewpointF: number | null;         // Fahrenheit
+  dewpointC: number | null;         // Celsius
   // Wind
-  windSpeedMph: number;      // Miles per hour
-  windSpeedKmh: number;      // Kilometers per hour
-  windDirection: number;     // Degrees (0-360, meteorological)
+  windSpeedMph: number | null;      // Miles per hour
+  windSpeedKmh: number | null;      // Kilometers per hour
+  windDirection: number | null;     // Degrees (0-360, meteorological)
   // Precipitation
-  precipitationMm: number;   // Precipitation in mm
-  precipitationIn: number;   // Precipitation in inches
+  precipitationMm: number | null;   // Precipitation in mm
+  precipitationIn: number | null;   // Precipitation in inches
   // Derived
-  feelsLikeF: number;        // Heat index or wind chill
-  feelsLikeC: number;
+  feelsLikeF: number | null;        // Heat index or wind chill
+  feelsLikeC: number | null;
 }
 
 /**
@@ -1153,25 +1159,30 @@ export async function fetchPointForecast(
   const forecasts: PointForecast[] = [];
   
   for (let i = 0; i < responseTimestamps.length; i++) {
-    const tempK = tempValues[i] ?? 273.15;
-    const tempF = kelvinToFahrenheit(tempK);
-    const tempC = kelvinToCelsius(tempK);
+    // Missing (null) values stay null - no defaults (WX-149)
+    const tempK = valueAt(tempValues, i);
+    const tempF = mapMissing(tempK, kelvinToFahrenheit);
+    const tempC = mapMissing(tempK, kelvinToCelsius);
     
-    const rh = rhValues[i] ?? 50;
+    const rh = valueAt(rhValues, i);
     
-    const dptK = dptValues[i] ?? tempK - 10;
-    const dptF = kelvinToFahrenheit(dptK);
-    const dptC = kelvinToCelsius(dptK);
+    const dptK = valueAt(dptValues, i);
+    const dptF = mapMissing(dptK, kelvinToFahrenheit);
+    const dptC = mapMissing(dptK, kelvinToCelsius);
     
-    const u = ugrdValues[i] ?? 0;
-    const v = vgrdValues[i] ?? 0;
-    const windSpeedMs = calcWindSpeed(u, v);
-    const windMph = msToMph(windSpeedMs);
+    const u = valueAt(ugrdValues, i);
+    const v = valueAt(vgrdValues, i);
+    const hasWind = u !== null && v !== null;
+    const windSpeedMs = hasWind ? calcWindSpeed(u, v) : null;
+    const windMph = mapMissing(windSpeedMs, msToMph);
     
-    const feelsF = calcFeelsLike(tempF, rh, windMph);
+    // Feels-like needs temperature, humidity and wind
+    const feelsF = tempF !== null && rh !== null && windMph !== null
+      ? calcFeelsLike(tempF, rh, windMph)
+      : null;
     
-    const precipMm = apcpValues[i] ?? 0;
-    const precipIn = precipMm / 25.4; // Convert mm to inches
+    const precipMm = valueAt(apcpValues, i);
+    const precipIn = mapMissing(precipMm, mm => mm / 25.4); // Convert mm to inches
     
     forecasts.push({
       datetime: responseTimestamps[i],
@@ -1182,12 +1193,12 @@ export async function fetchPointForecast(
       dewpointF: dptF,
       dewpointC: dptC,
       windSpeedMph: windMph,
-      windSpeedKmh: msToKmh(windSpeedMs),
-      windDirection: calcWindDirection(u, v),
+      windSpeedKmh: mapMissing(windSpeedMs, msToKmh),
+      windDirection: hasWind ? calcWindDirection(u, v) : null,
       precipitationMm: precipMm,
       precipitationIn: precipIn,
       feelsLikeF: feelsF,
-      feelsLikeC: kelvinToCelsius((feelsF - 32) * 5/9 + 273.15),
+      feelsLikeC: mapMissing(feelsF, f => kelvinToCelsius((f - 32) * 5/9 + 273.15)),
     });
   }
   
@@ -1356,14 +1367,19 @@ export async function fetchPaintingForecast(
   const forecasts: PaintingForecast[] = [];
   
   for (let i = 0; i < responseTimestamps.length; i++) {
-    const tempK = tempValues[i] ?? 273.15;
+    // A step with a missing (null) input is left out rather than judged on
+    // made-up weather (WX-149)
+    const tempK = valueAt(tempValues, i);
+    const rh = valueAt(rhValues, i);
+    const u = valueAt(ugrdValues, i);
+    const v = valueAt(vgrdValues, i);
+    if (tempK === null || rh === null || u === null || v === null) {
+      continue;
+    }
+
     const tempF = kelvinToFahrenheit(tempK);
     const tempC = kelvinToCelsius(tempK);
     
-    const rh = rhValues[i] ?? 50;
-    
-    const u = ugrdValues[i] ?? 0;
-    const v = vgrdValues[i] ?? 0;
     const windSpeedMs = calcWindSpeed(u, v);
     const windMph = msToMph(windSpeedMs);
     const windKmh = msToKmh(windSpeedMs);
@@ -2191,27 +2207,31 @@ export async function fetchMowingConditions(
     const hour = blockTime.getHours();
     const minute = blockTime.getMinutes();
     
-    // Extract raw values (with defaults)
-    const tmpK = tmpValues[i] ?? 288;  // ~59°F default
-    const tmpF = kelvinToFahrenheit(tmpK);
-    const tmpC = kelvinToCelsius(tmpK);
-    
-    const rh = rhValues[i] ?? 50;
-    
-    const dptK = dptValues[i] ?? (tmpK - 5);  // Default 5K spread
-    const dptF = kelvinToFahrenheit(dptK);
+    // Raw inputs. A step with a missing (null) input is left out: scores must
+    // not be computed from made-up values (WX-149).
+    const inputs = resolveStepInputs({
+      tmpValues,
+      rhValues,
+      dptValues,
+      ugrdValues,
+      vgrdValues,
+      gustValues,
+      apcpValues,
+      popValues: null,  // HRRR uses APCP, not POP
+    }, i);
+    if (!inputs) {
+      continue;
+    }
+    const rh = inputs.rh;
+    const tmpF = kelvinToFahrenheit(inputs.tmpK);
+    const tmpC = kelvinToCelsius(inputs.tmpK);
+    const dptF = kelvinToFahrenheit(inputs.dptK);
     const spreadF = tmpF - dptF;
-    
-    const u = ugrdValues[i] ?? 0;
-    const v = vgrdValues[i] ?? 0;
-    const windSpeedMs = Math.sqrt(u * u + v * v);
-    const windSpeedMph = windSpeedMs * 2.237;
-    
-    const gustMs = gustValues[i] ?? windSpeedMs * 1.5;  // Default gust = 1.5x sustained
-    const gustMph = gustMs * 2.237;
+    const windSpeedMph = inputs.windSpeedMs * 2.237;
+    const gustMph = inputs.gustMs * 2.237;
     
     // Note: Server interpolates precipitation linearly, which represents accumulation rate
-    const precipMm = apcpValues[i] ?? 0;
+    const precipMm = inputs.precipMm;
     
     // Calculate scores (5 factors: precip 35%, temp 20%, wind 15%, dew 15%, time 15%)
     const precipScore = calcPrecipitationScore(precipMm, rh);
@@ -2599,7 +2619,8 @@ export async function fetchNDFDMowingData(
     
     // NDFD provides WSPD (sustained wind) instead of GUST
     // Estimate gust from sustained wind: GUST ≈ WSPD × 1.4 (typical gust factor)
-    const gustValues: number[] = wspd10mValues.map(wspd => wspd ? wspd * 1.4 : 0);
+    // A missing WSPD stays missing (it used to become a 0 m/s "calm" gust)
+    const gustValues: ValueSeries = wspd10mValues.map((_, i) => mapMissing(valueAt(wspd10mValues, i), wspd => wspd * 1.4));
     
     // Check what data we actually got
     const hasTmp = tmpValues.some(v => v !== null && v !== undefined);
@@ -2640,16 +2661,7 @@ export async function fetchNDFDMowingData(
 function buildMowingConditions(
   timestamps: string[],
   model: WeatherModel,
-  data: {
-    tmpValues: number[];
-    rhValues: number[];
-    dptValues: number[];
-    ugrdValues: number[] | null;
-    vgrdValues: number[] | null;
-    gustValues: number[];
-    apcpValues: number[] | null;
-    popValues: number[] | null;
-  },
+  data: StepSeries,
   modelRunTime?: string | null
 ): MowingConditions[] {
   const conditions: MowingConditions[] = [];
@@ -2661,52 +2673,23 @@ function buildMowingConditions(
     const hour = blockTime.getHours();
     const minute = blockTime.getMinutes();
     
-    // Temperature
-    const tmpK = data.tmpValues[i] ?? 288;
-    const tmpF = kelvinToFahrenheit(tmpK);
-    const tmpC = kelvinToCelsius(tmpK);
-    
-    // Humidity
-    const rh = data.rhValues[i] ?? 50;
-    
-    // Dew point
-    const dptK = data.dptValues[i] ?? (tmpK - 5);
-    const dptF = kelvinToFahrenheit(dptK);
+    // Raw inputs. A step with a missing (null) input is left out: scores must
+    // not be computed from made-up values (WX-149).
+    const inputs = resolveStepInputs(data, i);
+    if (!inputs) {
+      continue;
+    }
+    const { rh, precipMm, precipProbability } = inputs;
+    const tmpF = kelvinToFahrenheit(inputs.tmpK);
+    const tmpC = kelvinToCelsius(inputs.tmpK);
+    const dptF = kelvinToFahrenheit(inputs.dptK);
     const spreadF = tmpF - dptF;
-    
-    // Wind speed (from U/V if available, otherwise estimate from gust)
-    let windSpeedMph: number;
-    if (data.ugrdValues && data.vgrdValues) {
-      const u = data.ugrdValues[i] ?? 0;
-      const v = data.vgrdValues[i] ?? 0;
-      windSpeedMph = Math.sqrt(u * u + v * v) * 2.237;
-    } else {
-      // Estimate sustained wind as 60% of gust
-      windSpeedMph = (data.gustValues[i] ?? 5) * 2.237 * 0.6;
-    }
-    
-    // Gust
-    const gustMs = data.gustValues[i] ?? (windSpeedMph / 2.237 * 1.5);
-    const gustMph = gustMs * 2.237;
-    
-    // Precipitation - use APCP if available, otherwise derive from POP
-    let precipMm: number;
-    let precipProbability: number | null = null;
-    
-    if (data.apcpValues) {
-      precipMm = data.apcpValues[i] ?? 0;
-    } else if (data.popValues) {
-      // POP-based models: estimate precip from probability
-      precipProbability = data.popValues[i] ?? 0;
-      // Convert POP to estimated precip (rough heuristic)
-      precipMm = precipProbability > 50 ? (precipProbability / 100) * 2 : 0;
-    } else {
-      precipMm = 0;
-    }
+    const windSpeedMph = inputs.windSpeedMs * 2.237;
+    const gustMph = inputs.gustMs * 2.237;
     
     // Calculate scores
-    const precipScore = data.popValues 
-      ? calcPrecipitationScoreFromPOP(data.popValues[i] ?? 0)
+    const precipScore = precipProbability !== null
+      ? calcPrecipitationScoreFromPOP(precipProbability)
       : calcPrecipitationScore(precipMm, rh);
     const tempScore = calcTemperatureScore(tmpF);
     const windScore = calcWindScore(gustMph);
@@ -2962,15 +2945,17 @@ async function fetchMowingForecastGFS(
   const rhValues: number[] = data?.ranges?.RH?.values ?? [];
   const responseTimestamps: string[] = data?.domain?.axes?.t?.values ?? [];
   
-  return responseTimestamps.map((datetime, i) => {
-    const rh = rhValues[i] ?? 50;
+  // A step without an RH value is left out, not reported as 50 % (WX-149)
+  return responseTimestamps.flatMap((datetime, i) => {
+    const rh = valueAt(rhValues, i);
+    if (rh === null) return [];
     const blockTime = new Date(datetime);
-    return {
+    return [{
       datetime,
       relativeHumidity: rh,
       isDry: rh < humidityThreshold,
       hour: blockTime.getHours(),
-    };
+    }];
   });
 }
 
@@ -3419,16 +3404,7 @@ export function recalculatePaintingConditions(
 function buildPaintingConditions(
   timestamps: string[],
   model: WeatherModel,
-  data: {
-    tmpValues: number[];
-    rhValues: number[];
-    dptValues: number[];
-    ugrdValues: number[] | null;
-    vgrdValues: number[] | null;
-    gustValues: number[];
-    apcpValues: number[] | null;
-    popValues: number[] | null;
-  },
+  data: StepSeries,
   modelRunTime?: string | null
 ): PaintingConditions[] {
   const conditions: PaintingConditions[] = [];
@@ -3440,45 +3416,19 @@ function buildPaintingConditions(
     const hour = blockTime.getHours();
     const minute = blockTime.getMinutes();
     
-    // Temperature
-    const tmpK = data.tmpValues[i] ?? 288;
-    const tmpF = kelvinToFahrenheit(tmpK);
-    const tmpC = kelvinToCelsius(tmpK);
-    
-    // Humidity
-    const rh = data.rhValues[i] ?? 50;
-    
-    // Dew point
-    const dptK = data.dptValues[i] ?? (tmpK - 5);
-    const dptF = kelvinToFahrenheit(dptK);
+    // Raw inputs. A step with a missing (null) input is left out: scores must
+    // not be computed from made-up values (WX-149).
+    const inputs = resolveStepInputs(data, i);
+    if (!inputs) {
+      continue;
+    }
+    const { rh, precipMm, precipProbability } = inputs;
+    const tmpF = kelvinToFahrenheit(inputs.tmpK);
+    const tmpC = kelvinToCelsius(inputs.tmpK);
+    const dptF = kelvinToFahrenheit(inputs.dptK);
     const spreadF = tmpF - dptF;
-    
-    // Wind speed (from U/V if available, otherwise estimate from gust)
-    let windSpeedMph: number;
-    if (data.ugrdValues && data.vgrdValues) {
-      const u = data.ugrdValues[i] ?? 0;
-      const v = data.vgrdValues[i] ?? 0;
-      windSpeedMph = Math.sqrt(u * u + v * v) * 2.237;
-    } else {
-      windSpeedMph = (data.gustValues[i] ?? 5) * 2.237 * 0.6;
-    }
-    
-    // Gust
-    const gustMs = data.gustValues[i] ?? (windSpeedMph / 2.237 * 1.5);
-    const gustMph = gustMs * 2.237;
-    
-    // Precipitation
-    let precipMm: number;
-    let precipProbability: number | null = null;
-    
-    if (data.apcpValues) {
-      precipMm = data.apcpValues[i] ?? 0;
-    } else if (data.popValues) {
-      precipProbability = data.popValues[i] ?? 0;
-      precipMm = precipProbability > 50 ? (precipProbability / 100) * 2 : 0;
-    } else {
-      precipMm = 0;
-    }
+    const windSpeedMph = inputs.windSpeedMs * 2.237;
+    const gustMph = inputs.gustMs * 2.237;
     
     // Calculate scores
     const precipScore = calcPaintPrecipitationScore(precipMm, precipProbability, rh);
@@ -3908,7 +3858,8 @@ export async function fetchNDFDPaintingData(
 
     // NDFD provides WSPD (sustained wind) instead of GUST
     // Estimate gust from sustained wind: GUST ≈ WSPD × 1.4 (typical gust factor)
-    const gustValues: number[] = wspd10mValues.map(wspd => wspd ? wspd * 1.4 : 0);
+    // A missing WSPD stays missing (it used to become a 0 m/s "calm" gust)
+    const gustValues: ValueSeries = wspd10mValues.map((_, i) => mapMissing(valueAt(wspd10mValues, i), wspd => wspd * 1.4));
 
     // Check what data we actually got
     const hasTmp = tmpValues.some(v => v !== null && v !== undefined);
@@ -4063,7 +4014,8 @@ function blendPaintingModelData(
  */
 export interface PositionTimeSeriesPoint {
   timestamp: string;
-  value: number;
+  /** null when the server has no value at this time (never coerced to 0) */
+  value: number | null;
 }
 
 /**
@@ -4128,7 +4080,7 @@ export async function fetchPositionTimeSeries(
     for (let i = 0; i < responseTimestamps.length && i < values.length; i++) {
       points.push({
         timestamp: responseTimestamps[i],
-        value: values[i],
+        value: valueAt(values, i),
       });
     }
 

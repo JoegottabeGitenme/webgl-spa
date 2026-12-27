@@ -63,6 +63,7 @@
   import { TileCompositor, getTileCompositor, type CompositeResult } from "../tiles/TileCompositor";
   import { resolveParameterScale, type ParameterScale } from "../tiles/parameter-scales";
   import { blendValidBilinear, isNodataPixel, maskNodata } from "../tiles/nodata";
+  import { hasValue, interpolateSeriesAt, type NullableTimeSeriesPoint } from "../data/missing";
   import { fetchTiles } from "../data/edr-client";
 
   // Props
@@ -320,7 +321,7 @@
     lng: number;
     lat: number;
     value: number | null;
-    positionData: TimeSeriesPoint[] | null;
+    positionData: NullableTimeSeriesPoint[] | null;  // API series; value is null where the server has no data
     positionValue: number | null;
     positionLoading: boolean;
     maplibreMarker?: maplibregl.Marker;
@@ -4625,13 +4626,19 @@
    */
   function generateSparklineSVG(
     framePoints: TimeSeriesPoint[],
-    positionPoints: TimeSeriesPoint[] | null,
+    positionPointsRaw: NullableTimeSeriesPoint[] | null,
     currentTimestamp: string | null,
     width: number = 160,
     height: number = 40,
     units: string | undefined
   ): string {
     if (framePoints.length < 2) return '';
+
+    // Only points that carry a value are drawn; a missing (null) point must
+    // not enter the scale or the line as 0
+    const positionPoints: TimeSeriesPoint[] | null = positionPointsRaw
+      ? positionPointsRaw.filter(hasValue)
+      : null;
 
     // Combine all values to determine shared scale
     const frameValues = framePoints.map(p => p.value);
@@ -5003,55 +5010,15 @@
   }
 
   /**
-   * Interpolate a value at a specific timestamp from time series data
+   * Interpolate a value at a specific timestamp from time series data.
+   * Returns null when a point needed for the answer has no value (the popup
+   * then shows "--" instead of a number made from null-as-0).
    */
   function interpolateValueAtTimestamp(
-    data: TimeSeriesPoint[],
+    data: NullableTimeSeriesPoint[],
     targetTimestamp: string
   ): number | null {
-    if (data.length === 0) return null;
-
-    const targetTime = new Date(targetTimestamp).getTime();
-
-    // Find the two points surrounding the target time
-    let before: TimeSeriesPoint | null = null;
-    let after: TimeSeriesPoint | null = null;
-
-    for (let i = 0; i < data.length; i++) {
-      const pointTime = new Date(data[i].timestamp).getTime();
-      if (pointTime <= targetTime) {
-        before = data[i];
-      }
-      if (pointTime >= targetTime && !after) {
-        after = data[i];
-        break;
-      }
-    }
-
-    // If exact match or only one point available
-    if (before && after && before.timestamp === after.timestamp) {
-      return before.value;
-    }
-
-    // If target is before all data points
-    if (!before && after) {
-      return after.value;
-    }
-
-    // If target is after all data points
-    if (before && !after) {
-      return before.value;
-    }
-
-    // Interpolate between the two points
-    if (before && after) {
-      const beforeTime = new Date(before.timestamp).getTime();
-      const afterTime = new Date(after.timestamp).getTime();
-      const ratio = (targetTime - beforeTime) / (afterTime - beforeTime);
-      return before.value + ratio * (after.value - before.value);
-    }
-
-    return null;
+    return interpolateSeriesAt(data, targetTimestamp);
   }
 
   const MAX_MARKERS = 5;
