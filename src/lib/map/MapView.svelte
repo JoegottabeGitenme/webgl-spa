@@ -61,7 +61,7 @@
   } from "../tiles/tile-utils";
   import { TileCache, getTileCache, type CachedTile } from "../tiles/TileCache";
   import { TileCompositor, getTileCompositor, type CompositeResult } from "../tiles/TileCompositor";
-  import { getParameterScale, type ParameterScale } from "../tiles/parameter-scales";
+  import { resolveParameterScale, type ParameterScale } from "../tiles/parameter-scales";
   import { fetchTiles } from "../data/edr-client";
 
   // Props
@@ -1416,7 +1416,9 @@
     isMercatorProjected = false;  // Tiles are CRS:84, client reprojection needed
     
     // Create a synthetic currentTile for compatibility with existing code
-    const paramScale = getParameterScale(selectedParameter);
+    // Unlisted parameters use the range the server encoded the tiles with
+    const firstTile = fetchResult.tiles.values().next().value;
+    const paramScale = resolveParameterScale(selectedParameter, firstTile);
     currentTile = {
       image: createImageFromData(composite.data, composite.width, composite.height),
       metadata: {
