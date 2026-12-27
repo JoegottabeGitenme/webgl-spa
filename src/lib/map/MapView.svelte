@@ -62,6 +62,7 @@
   import { TileCache, getTileCache, type CachedTile } from "../tiles/TileCache";
   import { TileCompositor, getTileCompositor, type CompositeResult } from "../tiles/TileCompositor";
   import { resolveParameterScale, type ParameterScale } from "../tiles/parameter-scales";
+  import { blendValidBilinear, isNodataPixel, maskNodata } from "../tiles/nodata";
   import { fetchTiles } from "../data/edr-client";
 
   // Props
@@ -659,20 +660,10 @@
         const idx10 = (srcY1 * srcWidth + srcX0) * 4;
         const idx11 = (srcY1 * srcWidth + srcX1) * 4;
 
-        // Bilinear interpolation for each channel
+        // Validity-weighted bilinear interpolation: nodata (alpha 0) source
+        // pixels must not bleed their gray 0 into real values at coverage edges
         const dstIdx = (dstY * dstWidth + dstX) * 4;
-        for (let c = 0; c < 4; c++) {
-          const v00 = data[idx00 + c];
-          const v01 = data[idx01 + c];
-          const v10 = data[idx10 + c];
-          const v11 = data[idx11 + c];
-
-          const v0 = v00 * (1 - xFrac) + v01 * xFrac;
-          const v1 = v10 * (1 - xFrac) + v11 * xFrac;
-          const v = v0 * (1 - yFrac) + v1 * yFrac;
-
-          dstData[dstIdx + c] = Math.round(v);
-        }
+        blendValidBilinear(data, idx00, idx01, idx10, idx11, xFrac, yFrac, dstData, dstIdx);
       }
     }
 
@@ -1020,6 +1011,10 @@
       // Smooth gradient: pixel 0 = min color, pixel 255 = max color
       coloredData = applyColormapToImageData(processedData, scale, alpha);
     }
+
+    // Nodata pixels (alpha 0 from the server) stay transparent instead of
+    // being painted with the colour of the scale minimum
+    maskNodata(coloredData, processedData);
     
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const imageData = new ImageData(coloredData as any, width, height);
@@ -4550,6 +4545,12 @@
 
     // Sample the grayscale value (R channel of RGBA)
     const idx = (clampedY * width + clampedX) * 4;
+
+    // Nodata (alpha 0): there is no value here; gray 0 would read as the scale minimum
+    if (isNodataPixel(data, idx)) {
+      return null;
+    }
+
     const grayscaleValue = data[idx];
 
     // Convert to actual data value

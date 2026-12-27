@@ -6,6 +6,7 @@
  */
 
 import type { CachedTile } from './TileCache';
+import { blendValidBilinear } from './nodata';
 import {
   type TileCoord,
   type BBox,
@@ -207,18 +208,10 @@ export class TileCompositor {
 
         const dstIdx = (y * dstTotalWidth + x) * 4;
 
-        for (let c = 0; c < 4; c++) {
-          const v00 = srcData[idx00 + c];
-          const v01 = srcData[idx01 + c];
-          const v10 = srcData[idx10 + c];
-          const v11 = srcData[idx11 + c];
-
-          const v0 = v00 * (1 - xFrac) + v01 * xFrac;
-          const v1 = v10 * (1 - xFrac) + v11 * xFrac;
-          const v = v0 * (1 - yFrac) + v1 * yFrac;
-
-          dstData[dstIdx + c] = Math.round(v);
-        }
+        // Validity-weighted interpolation: nodata (alpha 0) source pixels do
+        // not contribute to the value, and the output is either a real value
+        // with alpha 255 or left as it was (nodata, or another tile's data).
+        blendValidBilinear(srcData, idx00, idx01, idx10, idx11, xFrac, yFrac, dstData, dstIdx);
       }
     }
   }

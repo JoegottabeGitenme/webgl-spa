@@ -431,6 +431,12 @@ export function renormalizeToGlobalScale(
   tileMax *= factor;
   
   for (let i = 0; i < grayscaleData.length; i += 4) {
+    // Nodata (alpha 0) stays nodata: gray 0 / alpha 0. Renormalizing its gray
+    // would give missing pixels a plausible-looking value on the global scale.
+    if (grayscaleData[i + 3] === 0) {
+      continue; // result is zero-initialized
+    }
+
     // Get grayscale value (assuming R=G=B)
     const localGrayscale = grayscaleData[i];
     
