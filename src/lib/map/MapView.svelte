@@ -61,7 +61,9 @@
   } from "../tiles/tile-utils";
   import { TileCache, getTileCache, type CachedTile } from "../tiles/TileCache";
   import { TileCompositor, getTileCompositor, type CompositeResult } from "../tiles/TileCompositor";
-  import { getParameterScale, type ParameterScale } from "../tiles/parameter-scales";
+  import { resolveParameterScale, type ParameterScale } from "../tiles/parameter-scales";
+  import { blendValidBilinear, isNodataPixel, maskNodata } from "../tiles/nodata";
+  import { hasValue, interpolateSeriesAt, type NullableTimeSeriesPoint } from "../data/missing";
   import { fetchTiles } from "../data/edr-client";
 
   // Props
@@ -319,7 +321,7 @@
     lng: number;
     lat: number;
     value: number | null;
-    positionData: TimeSeriesPoint[] | null;
+    positionData: NullableTimeSeriesPoint[] | null;  // API series; value is null where the server has no data
     positionValue: number | null;
     positionLoading: boolean;
     maplibreMarker?: maplibregl.Marker;
@@ -659,20 +661,10 @@
         const idx10 = (srcY1 * srcWidth + srcX0) * 4;
         const idx11 = (srcY1 * srcWidth + srcX1) * 4;
 
-        // Bilinear interpolation for each channel
+        // Validity-weighted bilinear interpolation: nodata (alpha 0) source
+        // pixels must not bleed their gray 0 into real values at coverage edges
         const dstIdx = (dstY * dstWidth + dstX) * 4;
-        for (let c = 0; c < 4; c++) {
-          const v00 = data[idx00 + c];
-          const v01 = data[idx01 + c];
-          const v10 = data[idx10 + c];
-          const v11 = data[idx11 + c];
-
-          const v0 = v00 * (1 - xFrac) + v01 * xFrac;
-          const v1 = v10 * (1 - xFrac) + v11 * xFrac;
-          const v = v0 * (1 - yFrac) + v1 * yFrac;
-
-          dstData[dstIdx + c] = Math.round(v);
-        }
+        blendValidBilinear(data, idx00, idx01, idx10, idx11, xFrac, yFrac, dstData, dstIdx);
       }
     }
 
@@ -1020,6 +1012,10 @@
       // Smooth gradient: pixel 0 = min color, pixel 255 = max color
       coloredData = applyColormapToImageData(processedData, scale, alpha);
     }
+
+    // Nodata pixels (alpha 0 from the server) stay transparent instead of
+    // being painted with the colour of the scale minimum
+    maskNodata(coloredData, processedData);
     
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const imageData = new ImageData(coloredData as any, width, height);
@@ -1416,7 +1412,9 @@
     isMercatorProjected = false;  // Tiles are CRS:84, client reprojection needed
     
     // Create a synthetic currentTile for compatibility with existing code
-    const paramScale = getParameterScale(selectedParameter);
+    // Unlisted parameters use the range the server encoded the tiles with
+    const firstTile = fetchResult.tiles.values().next().value;
+    const paramScale = resolveParameterScale(selectedParameter, firstTile);
     currentTile = {
       image: createImageFromData(composite.data, composite.width, composite.height),
       metadata: {
@@ -4548,6 +4546,12 @@
 
     // Sample the grayscale value (R channel of RGBA)
     const idx = (clampedY * width + clampedX) * 4;
+
+    // Nodata (alpha 0): there is no value here; gray 0 would read as the scale minimum
+    if (isNodataPixel(data, idx)) {
+      return null;
+    }
+
     const grayscaleValue = data[idx];
 
     // Convert to actual data value
@@ -4622,13 +4626,19 @@
    */
   function generateSparklineSVG(
     framePoints: TimeSeriesPoint[],
-    positionPoints: TimeSeriesPoint[] | null,
+    positionPointsRaw: NullableTimeSeriesPoint[] | null,
     currentTimestamp: string | null,
     width: number = 160,
     height: number = 40,
     units: string | undefined
   ): string {
     if (framePoints.length < 2) return '';
+
+    // Only points that carry a value are drawn; a missing (null) point must
+    // not enter the scale or the line as 0
+    const positionPoints: TimeSeriesPoint[] | null = positionPointsRaw
+      ? positionPointsRaw.filter(hasValue)
+      : null;
 
     // Combine all values to determine shared scale
     const frameValues = framePoints.map(p => p.value);
@@ -5000,55 +5010,15 @@
   }
 
   /**
-   * Interpolate a value at a specific timestamp from time series data
+   * Interpolate a value at a specific timestamp from time series data.
+   * Returns null when a point needed for the answer has no value (the popup
+   * then shows "--" instead of a number made from null-as-0).
    */
   function interpolateValueAtTimestamp(
-    data: TimeSeriesPoint[],
+    data: NullableTimeSeriesPoint[],
     targetTimestamp: string
   ): number | null {
-    if (data.length === 0) return null;
-
-    const targetTime = new Date(targetTimestamp).getTime();
-
-    // Find the two points surrounding the target time
-    let before: TimeSeriesPoint | null = null;
-    let after: TimeSeriesPoint | null = null;
-
-    for (let i = 0; i < data.length; i++) {
-      const pointTime = new Date(data[i].timestamp).getTime();
-      if (pointTime <= targetTime) {
-        before = data[i];
-      }
-      if (pointTime >= targetTime && !after) {
-        after = data[i];
-        break;
-      }
-    }
-
-    // If exact match or only one point available
-    if (before && after && before.timestamp === after.timestamp) {
-      return before.value;
-    }
-
-    // If target is before all data points
-    if (!before && after) {
-      return after.value;
-    }
-
-    // If target is after all data points
-    if (before && !after) {
-      return before.value;
-    }
-
-    // Interpolate between the two points
-    if (before && after) {
-      const beforeTime = new Date(before.timestamp).getTime();
-      const afterTime = new Date(after.timestamp).getTime();
-      const ratio = (targetTime - beforeTime) / (afterTime - beforeTime);
-      return before.value + ratio * (after.value - before.value);
-    }
-
-    return null;
+    return interpolateSeriesAt(data, targetTimestamp);
   }
 
   const MAX_MARKERS = 5;
@@ -5875,7 +5845,7 @@
   {#if currentVerticalExtent && !compact}
     <div class="map-view__vertical-slider">
       <div class="map-view__vertical-label">
-        {currentVerticalExtent.units ?? 'hPa'}
+        {currentVerticalExtent.units ?? ''}
       </div>
       <input
         type="range"
@@ -5889,7 +5859,7 @@
           handleVerticalLevelChange(currentVerticalExtent!.values[idx]);
         }}
         orient="vertical"
-        title={`Vertical level: ${selectedVerticalLevel ?? currentVerticalExtent.values[0]} ${currentVerticalExtent.units ?? 'hPa'}`}
+        title={`Vertical level: ${selectedVerticalLevel ?? currentVerticalExtent.values[0]} ${currentVerticalExtent.units ?? ''}`.trim()}
       />
       <div class="map-view__vertical-value">
         {selectedVerticalLevel ?? currentVerticalExtent.values[0]}

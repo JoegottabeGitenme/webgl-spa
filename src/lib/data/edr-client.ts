@@ -14,6 +14,16 @@ import {
 } from '../tiles/tile-utils';
 import { type CachedTile, type TileCache } from '../tiles/TileCache';
 import { renormalizeToGlobalScale } from '../tiles/parameter-scales';
+import { mapMissing, resolveStepInputs, valueAt, type StepSeries, type ValueSeries } from './missing';
+import { parseVerticalExtent, type VerticalExtent } from './vertical-extent';
+import { buildAreaQueryParams } from './area-request';
+import { fetchIfNdfdEnabled, type WeatherModel } from './weather-models';
+import { parseEdrHeaders } from './edr-headers';
+import {
+  mergeCoverageJSONResponses,
+  splitTimeRangeIntoChunks,
+  type CoverageJSONResponse,
+} from './coverage-chunks';
 
 // Re-export config functions for convenience
 export { getEdrBaseUrl, setEdrBaseUrl, getEdrApiKey, setEdrApiKey, getDefaultEdrUrl, getEdrDepth, setEdrDepth, getDefaultDepth } from './edr-config';
@@ -49,99 +59,8 @@ export const INTERPOLATION_CONFIG = {
   chunkHours: 6,  // Hours per chunk (6 hours * 6 steps/hour = 36 steps, well under limit)
 };
 
-/**
- * CoverageJSON response type for EDR API.
- * Used for type-safe access to weather data responses.
- */
-interface CoverageJSONResponse {
-  type?: string;
-  domain?: {
-    type?: string;
-    domainType?: string;
-    axes?: {
-      t?: { values?: string[] };
-      x?: { values?: number[] };
-      y?: { values?: number[] };
-    };
-  };
-  ranges?: Record<string, {
-    type?: string;
-    dataType?: string;
-    values?: number[];
-    shape?: number[];
-  }>;
-}
-
-/**
- * Split a time range into chunks to avoid exceeding API time step limits.
- * The API has a limit of 350 time steps per request. With 10-minute intervals,
- * that's about 58 hours. We use 6-hour chunks to be safe.
- * 
- * @param startTime - ISO 8601 start time
- * @param endTime - ISO 8601 end time
- * @returns Array of [chunkStart, chunkEnd] tuples
- */
-function splitTimeRangeIntoChunks(startTime: string, endTime: string): [string, string][] {
-  const chunks: [string, string][] = [];
-  const start = new Date(startTime);
-  const end = new Date(endTime);
-  const chunkMs = INTERPOLATION_CONFIG.chunkHours * 60 * 60 * 1000;
-  
-  let chunkStart = start;
-  while (chunkStart < end) {
-    const chunkEnd = new Date(Math.min(chunkStart.getTime() + chunkMs, end.getTime()));
-    chunks.push([chunkStart.toISOString(), chunkEnd.toISOString()]);
-    chunkStart = chunkEnd;
-  }
-  
-  return chunks;
-}
-
-/**
- * Merge CoverageJSON responses from multiple chunks.
- * Concatenates timestamp arrays and value arrays from each chunk.
- * 
- * @param responses - Array of CoverageJSON response objects
- * @returns Merged response with all timestamps and values
- */
-function mergeCoverageJSONResponses(responses: CoverageJSONResponse[]): CoverageJSONResponse {
-  if (responses.length === 0) return {};
-  if (responses.length === 1) return responses[0];
-  
-  // Start with a deep copy of the first response structure
-  const merged: CoverageJSONResponse = JSON.parse(JSON.stringify(responses[0]));
-  
-  // Merge timestamps
-  if (merged.domain?.axes?.t?.values) {
-    for (let i = 1; i < responses.length; i++) {
-      const respT = responses[i].domain?.axes?.t?.values;
-      if (respT) {
-        merged.domain.axes.t.values = merged.domain.axes.t.values.concat(respT);
-      }
-    }
-  }
-  
-  // Merge range values for each parameter
-  if (merged.ranges) {
-    for (const paramName of Object.keys(merged.ranges)) {
-      const param = merged.ranges[paramName];
-      if (param?.values) {
-        for (let i = 1; i < responses.length; i++) {
-          const respParam = responses[i].ranges?.[paramName];
-          if (respParam?.values) {
-            param.values = param.values.concat(respParam.values);
-          }
-        }
-        // Update shape if present
-        if (param.shape) {
-          param.shape = [param.values.length];
-        }
-      }
-    }
-  }
-  
-  return merged;
-}
+// CoverageJSON response type, time-range chunking and chunk merging live in
+// coverage-chunks.ts (merging keeps a chunk-boundary instant once).
 
 /**
  * Fetch CoverageJSON data with automatic chunking for large time ranges.
@@ -166,7 +85,7 @@ async function fetchWithChunking(
   }
 
   const [startTime, endTime] = datetimeParam.split('/');
-  const chunks = splitTimeRangeIntoChunks(startTime, endTime);
+  const chunks = splitTimeRangeIntoChunks(startTime, endTime, INTERPOLATION_CONFIG.chunkHours);
 
   // If only one chunk, fetch directly
   if (chunks.length === 1) {
@@ -341,12 +260,9 @@ export interface CollectionMetadata {
 
 /**
  * Vertical extent info for collections with pressure/height levels
+ * (see vertical-extent.ts for the two server contracts it is read from)
  */
-export interface VerticalExtent {
-  values: number[];  // Available vertical levels (e.g., pressure in hPa)
-  vrs?: string;      // Vertical reference system (e.g., "EPSG:5801" for pressure)
-  units?: string;    // Units label (e.g., "hPa", "m")
-}
+export type { VerticalExtent } from './vertical-extent';
 
 /**
  * Summary info for a collection (from /edr/collections list)
@@ -377,17 +293,9 @@ export async function fetchCollections(): Promise<CollectionSummary[]> {
 
   // OGC EDR collections response has a "collections" array
   const collections: CollectionSummary[] = (data.collections ?? []).map((c: any) => {
-    // Extract vertical extent if present
-    const vertical = c.extent?.vertical;
-    let verticalExtent: VerticalExtent | undefined;
-
-    if (vertical?.values && vertical.values.length > 0) {
-      verticalExtent = {
-        values: vertical.values.map((v: any) => typeof v === 'number' ? v : parseFloat(v)),
-        vrs: vertical.vrs,
-        units: vertical.vrs === 'EPSG:5801' ? 'hPa' : vertical.vrs === 'EPSG:5703' ? 'm' : undefined,
-      };
-    }
+    // Extract vertical extent if present. Levels are strings and the unit is in
+    // `unit` on current servers; numbers with a bare-unit `vrs` on old ones.
+    const verticalExtent: VerticalExtent | undefined = parseVerticalExtent(c.extent?.vertical);
 
     return {
       id: c.id,
@@ -422,65 +330,8 @@ export interface FetchTileOptions {
   z?: number; // Vertical level (e.g., pressure in hPa for isobaric data)
 }
 
-/**
- * Parse EDR-specific headers from response
- */
-function parseEdrHeaders(headers: Headers): TileMetadata {
-  const getHeader = (name: string): string => {
-    const value = headers.get(name);
-    if (!value) {
-      throw new Error(`Missing required header: ${name}`);
-    }
-    return value;
-  };
-
-  const getNumericHeader = (name: string): number => {
-    const value = parseFloat(getHeader(name));
-    if (isNaN(value)) {
-      throw new Error(`Invalid numeric header: ${name}`);
-    }
-    return value;
-  };
-
-  const bboxStr = getHeader("x-edr-bbox");
-  const bboxParts = bboxStr.split(",").map(Number);
-  if (bboxParts.length !== 4 || bboxParts.some(isNaN)) {
-    throw new Error(`Invalid bbox header: ${bboxStr}`);
-  }
-
-  const responseCrs = headers.get("x-edr-crs") ?? "CRS:84";
-
-  // Parse bbox - server appears to always return [west, south, east, north] in degrees
-  // regardless of requested CRS (CRS only affects image projection)
-  let [west, south, east, north] = bboxParts;
-
-  // Check if values look like meters (EPSG:3857) - if any coordinate > 360, it's meters
-  const looksLikeMeters = bboxParts.some(v => Math.abs(v) > 360);
-  if (looksLikeMeters) {
-    // Convert from meters to degrees
-    const [minX, minY, maxX, maxY] = bboxParts;
-    [west, south] = mercatorToLngLat(minX, minY);
-    [east, north] = mercatorToLngLat(maxX, maxY);
-    console.log(`Converted bbox from meters: [${minX}, ${minY}, ${maxX}, ${maxY}] -> [${west}, ${south}, ${east}, ${north}]`);
-  }
-
-  // Normalize longitudes from 0-360 to -180 to 180 range for web map compatibility
-  if (west > 180) west -= 360;
-  if (east > 180) east -= 360;
-
-  return {
-    encoding: getHeader("x-edr-encoding"),
-    min: getNumericHeader("x-edr-min"),
-    max: getNumericHeader("x-edr-max"),
-    units: getHeader("x-edr-units"),
-    bbox: [west, south, east, north] as [number, number, number, number],
-    width: getNumericHeader("x-edr-width"),
-    height: getNumericHeader("x-edr-height"),
-    parameter: getHeader("x-edr-parameter"),
-    crs: responseCrs,
-    datetime: headers.get("x-edr-datetime") ?? undefined,
-  };
-}
+// The response headers of a PNG tile are read by parseEdrHeaders (edr-headers.ts):
+// the valid time comes from X-EDR-Valid-Time, X-EDR-CRS is optional.
 
 /**
  * Load image from blob
@@ -526,57 +377,19 @@ function lngLatToMercator(lng: number, lat: number): [number, number] {
 }
 
 /**
- * Convert Web Mercator (EPSG:3857) coordinates in meters to lat/lng
- */
-function mercatorToLngLat(x: number, y: number): [number, number] {
-  const lng = x * 180 / 20037508.34;
-  const lat = Math.atan(Math.exp(y * Math.PI / 20037508.34)) * 360 / Math.PI - 90;
-  return [lng, lat];
-}
-
-/**
  * Build the EDR area query URL with POLYGON coordinates
  * Note: The server expects coordinates in lng/lat degrees regardless of output CRS.
  * The CRS parameter only affects the output projection of the returned image.
+ *
+ * The request carries crop=true (see area-request.ts): a projected grid (HRRR)
+ * is cut to the polygon's box instead of answering with its whole domain. The
+ * image is positioned by the X-EDR-BBox the server returns (parseEdrHeaders),
+ * not by the polygon built here.
  */
 function buildEdrUrl(options: ResolvedFetchOptions): string {
-  const { collection, parameter, width, height, bbox, crs, datetime, z } = options;
+  const params = buildAreaQueryParams(options, getEdrDepth());
 
-  // Always use lng/lat order (CRS:84 style) - server expects degrees for input
-  const polygon = `POLYGON((${bbox.west} ${bbox.south},${bbox.east} ${bbox.south},${bbox.east} ${bbox.north},${bbox.west} ${bbox.north},${bbox.west} ${bbox.south}))`;
-
-  const params = new URLSearchParams({
-    coords: polygon,
-    "parameter-name": parameter,
-    f: "png",
-    crs: crs,
-  });
-
-  // Add depth parameter if configured (some servers don't support it)
-  const depth = getEdrDepth();
-  if (depth !== null) {
-    params.append("depth", depth);
-  }
-
-  // Only include width/height if specified - otherwise server returns native grid resolution
-  if (width !== undefined) {
-    params.append("width", width.toString());
-  }
-  if (height !== undefined) {
-    params.append("height", height.toString());
-  }
-
-  // Add datetime if specified
-  if (datetime) {
-    params.append("datetime", datetime);
-  }
-
-  // Add vertical level if specified (e.g., pressure in hPa for isobaric data)
-  if (z !== undefined) {
-    params.append("z", z.toString());
-  }
-
-  return `${getEdrBaseUrl()}/edr/collections/${collection}/area?${params.toString()}`;
+  return `${getEdrBaseUrl()}/edr/collections/${options.collection}/area?${params.toString()}`;
 }
 
 /**
@@ -704,7 +517,8 @@ function dataTileToCachedTile(
       grayscaleData,
       dataTile.metadata.min,
       dataTile.metadata.max,
-      parameter
+      parameter,
+      dataTile.metadata.units
     );
   }
   
@@ -964,26 +778,31 @@ export function selectAnimationTimestamps(
 // POINT FORECAST QUERIES
 // ============================================================
 
+/**
+ * Forecast at a point. A field is null when the server returned no value for
+ * it at that time (past the model horizon, nodata cell, failed request) -
+ * it is never filled with a default.
+ */
 export interface PointForecast {
   datetime: string;
   // Temperature
-  temperatureK: number;   // Kelvin (raw from API)
-  temperatureF: number;   // Fahrenheit
-  temperatureC: number;   // Celsius
+  temperatureK: number | null;   // Kelvin (raw from API)
+  temperatureF: number | null;   // Fahrenheit
+  temperatureC: number | null;   // Celsius
   // Humidity & Dewpoint
-  relativeHumidity: number;  // Percentage (0-100)
-  dewpointF: number;         // Fahrenheit
-  dewpointC: number;         // Celsius
+  relativeHumidity: number | null;  // Percentage (0-100)
+  dewpointF: number | null;         // Fahrenheit
+  dewpointC: number | null;         // Celsius
   // Wind
-  windSpeedMph: number;      // Miles per hour
-  windSpeedKmh: number;      // Kilometers per hour
-  windDirection: number;     // Degrees (0-360, meteorological)
+  windSpeedMph: number | null;      // Miles per hour
+  windSpeedKmh: number | null;      // Kilometers per hour
+  windDirection: number | null;     // Degrees (0-360, meteorological)
   // Precipitation
-  precipitationMm: number;   // Precipitation in mm
-  precipitationIn: number;   // Precipitation in inches
+  precipitationMm: number | null;   // Precipitation in mm
+  precipitationIn: number | null;   // Precipitation in inches
   // Derived
-  feelsLikeF: number;        // Heat index or wind chill
-  feelsLikeC: number;
+  feelsLikeF: number | null;        // Heat index or wind chill
+  feelsLikeC: number | null;
 }
 
 /**
@@ -1073,7 +892,11 @@ export async function fetchPointForecast(
   // First get available timestamps from GFS
   const metadata = await fetchCollectionMetadata('gfs-height-agl');
   
-  // Select timestamps starting from now
+  // Select timestamps starting from now.
+  // NOTE (WX-150, left as is on purpose): `now` is this machine's clock, not the
+  // server's. With clock skew (a client clock that runs behind) the first step
+  // kept here can already be in the past, and one that runs ahead drops a step
+  // that is still current. The server sends no time of its own to compare with.
   const now = new Date();
   const availableTimestamps = metadata.availableTimestamps.filter(t => {
     return new Date(t) >= now;
@@ -1152,25 +975,30 @@ export async function fetchPointForecast(
   const forecasts: PointForecast[] = [];
   
   for (let i = 0; i < responseTimestamps.length; i++) {
-    const tempK = tempValues[i] ?? 273.15;
-    const tempF = kelvinToFahrenheit(tempK);
-    const tempC = kelvinToCelsius(tempK);
+    // Missing (null) values stay null - no defaults (WX-149)
+    const tempK = valueAt(tempValues, i);
+    const tempF = mapMissing(tempK, kelvinToFahrenheit);
+    const tempC = mapMissing(tempK, kelvinToCelsius);
     
-    const rh = rhValues[i] ?? 50;
+    const rh = valueAt(rhValues, i);
     
-    const dptK = dptValues[i] ?? tempK - 10;
-    const dptF = kelvinToFahrenheit(dptK);
-    const dptC = kelvinToCelsius(dptK);
+    const dptK = valueAt(dptValues, i);
+    const dptF = mapMissing(dptK, kelvinToFahrenheit);
+    const dptC = mapMissing(dptK, kelvinToCelsius);
     
-    const u = ugrdValues[i] ?? 0;
-    const v = vgrdValues[i] ?? 0;
-    const windSpeedMs = calcWindSpeed(u, v);
-    const windMph = msToMph(windSpeedMs);
+    const u = valueAt(ugrdValues, i);
+    const v = valueAt(vgrdValues, i);
+    const hasWind = u !== null && v !== null;
+    const windSpeedMs = hasWind ? calcWindSpeed(u, v) : null;
+    const windMph = mapMissing(windSpeedMs, msToMph);
     
-    const feelsF = calcFeelsLike(tempF, rh, windMph);
+    // Feels-like needs temperature, humidity and wind
+    const feelsF = tempF !== null && rh !== null && windMph !== null
+      ? calcFeelsLike(tempF, rh, windMph)
+      : null;
     
-    const precipMm = apcpValues[i] ?? 0;
-    const precipIn = precipMm / 25.4; // Convert mm to inches
+    const precipMm = valueAt(apcpValues, i);
+    const precipIn = mapMissing(precipMm, mm => mm / 25.4); // Convert mm to inches
     
     forecasts.push({
       datetime: responseTimestamps[i],
@@ -1181,12 +1009,12 @@ export async function fetchPointForecast(
       dewpointF: dptF,
       dewpointC: dptC,
       windSpeedMph: windMph,
-      windSpeedKmh: msToKmh(windSpeedMs),
-      windDirection: calcWindDirection(u, v),
+      windSpeedKmh: mapMissing(windSpeedMs, msToKmh),
+      windDirection: hasWind ? calcWindDirection(u, v) : null,
       precipitationMm: precipMm,
       precipitationIn: precipIn,
       feelsLikeF: feelsF,
-      feelsLikeC: kelvinToCelsius((feelsF - 32) * 5/9 + 273.15),
+      feelsLikeC: mapMissing(feelsF, f => kelvinToCelsius((f - 32) * 5/9 + 273.15)),
     });
   }
   
@@ -1355,14 +1183,19 @@ export async function fetchPaintingForecast(
   const forecasts: PaintingForecast[] = [];
   
   for (let i = 0; i < responseTimestamps.length; i++) {
-    const tempK = tempValues[i] ?? 273.15;
+    // A step with a missing (null) input is left out rather than judged on
+    // made-up weather (WX-149)
+    const tempK = valueAt(tempValues, i);
+    const rh = valueAt(rhValues, i);
+    const u = valueAt(ugrdValues, i);
+    const v = valueAt(vgrdValues, i);
+    if (tempK === null || rh === null || u === null || v === null) {
+      continue;
+    }
+
     const tempF = kelvinToFahrenheit(tempK);
     const tempC = kelvinToCelsius(tempK);
     
-    const rh = rhValues[i] ?? 50;
-    
-    const u = ugrdValues[i] ?? 0;
-    const v = vgrdValues[i] ?? 0;
     const windSpeedMs = calcWindSpeed(u, v);
     const windMph = msToMph(windSpeedMs);
     const windKmh = msToKmh(windSpeedMs);
@@ -1403,54 +1236,18 @@ export async function fetchPaintingForecast(
 
 export type MowStatus = 'great' | 'good' | 'marginal' | 'poor' | 'bad' | 'night' | 'unavailable';
 
-// Weather model identifier
-export type WeatherModel = 'hrrr' | 'gfs' | 'nbm' | 'ndfd';
-
-// Model metadata for UI display
-export interface ModelInfo {
-  id: WeatherModel;
-  name: string;
-  resolution: string;
-  description: string;
-  color: string;
-  maxHoursAhead: number;
-}
-
-// Model configuration
-export const WEATHER_MODELS: Record<WeatherModel, ModelInfo> = {
-  hrrr: {
-    id: 'hrrr',
-    name: 'HRRR',
-    resolution: '3km',
-    description: 'High-Resolution Rapid Refresh',
-    color: '#3b82f6', // Blue
-    maxHoursAhead: 18,
-  },
-  gfs: {
-    id: 'gfs',
-    name: 'GFS',
-    resolution: '22km',
-    description: 'Global Forecast System',
-    color: '#22c55e', // Green
-    maxHoursAhead: 120,
-  },
-  nbm: {
-    id: 'nbm',
-    name: 'NBM',
-    resolution: '2.5km',
-    description: 'National Blend of Models',
-    color: '#8b5cf6', // Purple
-    maxHoursAhead: 72,
-  },
-  ndfd: {
-    id: 'ndfd',
-    name: 'NDFD',
-    resolution: '2.5km',
-    description: 'National Digital Forecast Database (Official NWS)',
-    color: '#f97316', // Orange
-    maxHoursAhead: 168,
-  },
-};
+// Weather model identifiers, their UI metadata and which of them are offered
+// live in weather-models.ts. WEATHER_MODELS lists only the offered ones: NDFD
+// is hidden while NDFD_OPTION_ENABLED is false (its collections are disabled
+// on the server).
+export {
+  ALL_WEATHER_MODELS,
+  NDFD_OPTION_ENABLED,
+  WEATHER_MODELS,
+  isWeatherModelOffered,
+  type ModelInfo,
+  type WeatherModel,
+} from './weather-models';
 
 export interface MowScores {
   precipitation: number;  // 0-100 (weight: 35%)
@@ -2190,27 +1987,31 @@ export async function fetchMowingConditions(
     const hour = blockTime.getHours();
     const minute = blockTime.getMinutes();
     
-    // Extract raw values (with defaults)
-    const tmpK = tmpValues[i] ?? 288;  // ~59°F default
-    const tmpF = kelvinToFahrenheit(tmpK);
-    const tmpC = kelvinToCelsius(tmpK);
-    
-    const rh = rhValues[i] ?? 50;
-    
-    const dptK = dptValues[i] ?? (tmpK - 5);  // Default 5K spread
-    const dptF = kelvinToFahrenheit(dptK);
+    // Raw inputs. A step with a missing (null) input is left out: scores must
+    // not be computed from made-up values (WX-149).
+    const inputs = resolveStepInputs({
+      tmpValues,
+      rhValues,
+      dptValues,
+      ugrdValues,
+      vgrdValues,
+      gustValues,
+      apcpValues,
+      popValues: null,  // HRRR uses APCP, not POP
+    }, i);
+    if (!inputs) {
+      continue;
+    }
+    const rh = inputs.rh;
+    const tmpF = kelvinToFahrenheit(inputs.tmpK);
+    const tmpC = kelvinToCelsius(inputs.tmpK);
+    const dptF = kelvinToFahrenheit(inputs.dptK);
     const spreadF = tmpF - dptF;
-    
-    const u = ugrdValues[i] ?? 0;
-    const v = vgrdValues[i] ?? 0;
-    const windSpeedMs = Math.sqrt(u * u + v * v);
-    const windSpeedMph = windSpeedMs * 2.237;
-    
-    const gustMs = gustValues[i] ?? windSpeedMs * 1.5;  // Default gust = 1.5x sustained
-    const gustMph = gustMs * 2.237;
+    const windSpeedMph = inputs.windSpeedMs * 2.237;
+    const gustMph = inputs.gustMs * 2.237;
     
     // Note: Server interpolates precipitation linearly, which represents accumulation rate
-    const precipMm = apcpValues[i] ?? 0;
+    const precipMm = inputs.precipMm;
     
     // Calculate scores (5 factors: precip 35%, temp 20%, wind 15%, dew 15%, time 15%)
     const precipScore = calcPrecipitationScore(precipMm, rh);
@@ -2598,7 +2399,8 @@ export async function fetchNDFDMowingData(
     
     // NDFD provides WSPD (sustained wind) instead of GUST
     // Estimate gust from sustained wind: GUST ≈ WSPD × 1.4 (typical gust factor)
-    const gustValues: number[] = wspd10mValues.map(wspd => wspd ? wspd * 1.4 : 0);
+    // A missing WSPD stays missing (it used to become a 0 m/s "calm" gust)
+    const gustValues: ValueSeries = wspd10mValues.map((_, i) => mapMissing(valueAt(wspd10mValues, i), wspd => wspd * 1.4));
     
     // Check what data we actually got
     const hasTmp = tmpValues.some(v => v !== null && v !== undefined);
@@ -2639,16 +2441,7 @@ export async function fetchNDFDMowingData(
 function buildMowingConditions(
   timestamps: string[],
   model: WeatherModel,
-  data: {
-    tmpValues: number[];
-    rhValues: number[];
-    dptValues: number[];
-    ugrdValues: number[] | null;
-    vgrdValues: number[] | null;
-    gustValues: number[];
-    apcpValues: number[] | null;
-    popValues: number[] | null;
-  },
+  data: StepSeries,
   modelRunTime?: string | null
 ): MowingConditions[] {
   const conditions: MowingConditions[] = [];
@@ -2660,52 +2453,23 @@ function buildMowingConditions(
     const hour = blockTime.getHours();
     const minute = blockTime.getMinutes();
     
-    // Temperature
-    const tmpK = data.tmpValues[i] ?? 288;
-    const tmpF = kelvinToFahrenheit(tmpK);
-    const tmpC = kelvinToCelsius(tmpK);
-    
-    // Humidity
-    const rh = data.rhValues[i] ?? 50;
-    
-    // Dew point
-    const dptK = data.dptValues[i] ?? (tmpK - 5);
-    const dptF = kelvinToFahrenheit(dptK);
+    // Raw inputs. A step with a missing (null) input is left out: scores must
+    // not be computed from made-up values (WX-149).
+    const inputs = resolveStepInputs(data, i);
+    if (!inputs) {
+      continue;
+    }
+    const { rh, precipMm, precipProbability } = inputs;
+    const tmpF = kelvinToFahrenheit(inputs.tmpK);
+    const tmpC = kelvinToCelsius(inputs.tmpK);
+    const dptF = kelvinToFahrenheit(inputs.dptK);
     const spreadF = tmpF - dptF;
-    
-    // Wind speed (from U/V if available, otherwise estimate from gust)
-    let windSpeedMph: number;
-    if (data.ugrdValues && data.vgrdValues) {
-      const u = data.ugrdValues[i] ?? 0;
-      const v = data.vgrdValues[i] ?? 0;
-      windSpeedMph = Math.sqrt(u * u + v * v) * 2.237;
-    } else {
-      // Estimate sustained wind as 60% of gust
-      windSpeedMph = (data.gustValues[i] ?? 5) * 2.237 * 0.6;
-    }
-    
-    // Gust
-    const gustMs = data.gustValues[i] ?? (windSpeedMph / 2.237 * 1.5);
-    const gustMph = gustMs * 2.237;
-    
-    // Precipitation - use APCP if available, otherwise derive from POP
-    let precipMm: number;
-    let precipProbability: number | null = null;
-    
-    if (data.apcpValues) {
-      precipMm = data.apcpValues[i] ?? 0;
-    } else if (data.popValues) {
-      // POP-based models: estimate precip from probability
-      precipProbability = data.popValues[i] ?? 0;
-      // Convert POP to estimated precip (rough heuristic)
-      precipMm = precipProbability > 50 ? (precipProbability / 100) * 2 : 0;
-    } else {
-      precipMm = 0;
-    }
+    const windSpeedMph = inputs.windSpeedMs * 2.237;
+    const gustMph = inputs.gustMs * 2.237;
     
     // Calculate scores
-    const precipScore = data.popValues 
-      ? calcPrecipitationScoreFromPOP(data.popValues[i] ?? 0)
+    const precipScore = precipProbability !== null
+      ? calcPrecipitationScoreFromPOP(precipProbability)
       : calcPrecipitationScore(precipMm, rh);
     const tempScore = calcTemperatureScore(tmpF);
     const windScore = calcWindScore(gustMph);
@@ -2795,7 +2559,8 @@ export async function fetchMultiModelMowingData(
     fetchMowingConditions(lat, lng),
     fetchGFSMowingData(lat, lng, 120),
     fetchNBMMowingData(lat, lng, 72),
-    fetchNDFDMowingData(lat, lng, 168),
+    // Not requested while NDFD_OPTION_ENABLED is false (collections disabled on the server)
+    fetchIfNdfdEnabled(() => fetchNDFDMowingData(lat, lng, 168)),
   ]);
   
   const hrrr = hrrrResult.status === 'fulfilled' ? hrrrResult.value : [];
@@ -2961,15 +2726,17 @@ async function fetchMowingForecastGFS(
   const rhValues: number[] = data?.ranges?.RH?.values ?? [];
   const responseTimestamps: string[] = data?.domain?.axes?.t?.values ?? [];
   
-  return responseTimestamps.map((datetime, i) => {
-    const rh = rhValues[i] ?? 50;
+  // A step without an RH value is left out, not reported as 50 % (WX-149)
+  return responseTimestamps.flatMap((datetime, i) => {
+    const rh = valueAt(rhValues, i);
+    if (rh === null) return [];
     const blockTime = new Date(datetime);
-    return {
+    return [{
       datetime,
       relativeHumidity: rh,
       isDry: rh < humidityThreshold,
       hour: blockTime.getHours(),
-    };
+    }];
   });
 }
 
@@ -3418,16 +3185,7 @@ export function recalculatePaintingConditions(
 function buildPaintingConditions(
   timestamps: string[],
   model: WeatherModel,
-  data: {
-    tmpValues: number[];
-    rhValues: number[];
-    dptValues: number[];
-    ugrdValues: number[] | null;
-    vgrdValues: number[] | null;
-    gustValues: number[];
-    apcpValues: number[] | null;
-    popValues: number[] | null;
-  },
+  data: StepSeries,
   modelRunTime?: string | null
 ): PaintingConditions[] {
   const conditions: PaintingConditions[] = [];
@@ -3439,45 +3197,19 @@ function buildPaintingConditions(
     const hour = blockTime.getHours();
     const minute = blockTime.getMinutes();
     
-    // Temperature
-    const tmpK = data.tmpValues[i] ?? 288;
-    const tmpF = kelvinToFahrenheit(tmpK);
-    const tmpC = kelvinToCelsius(tmpK);
-    
-    // Humidity
-    const rh = data.rhValues[i] ?? 50;
-    
-    // Dew point
-    const dptK = data.dptValues[i] ?? (tmpK - 5);
-    const dptF = kelvinToFahrenheit(dptK);
+    // Raw inputs. A step with a missing (null) input is left out: scores must
+    // not be computed from made-up values (WX-149).
+    const inputs = resolveStepInputs(data, i);
+    if (!inputs) {
+      continue;
+    }
+    const { rh, precipMm, precipProbability } = inputs;
+    const tmpF = kelvinToFahrenheit(inputs.tmpK);
+    const tmpC = kelvinToCelsius(inputs.tmpK);
+    const dptF = kelvinToFahrenheit(inputs.dptK);
     const spreadF = tmpF - dptF;
-    
-    // Wind speed (from U/V if available, otherwise estimate from gust)
-    let windSpeedMph: number;
-    if (data.ugrdValues && data.vgrdValues) {
-      const u = data.ugrdValues[i] ?? 0;
-      const v = data.vgrdValues[i] ?? 0;
-      windSpeedMph = Math.sqrt(u * u + v * v) * 2.237;
-    } else {
-      windSpeedMph = (data.gustValues[i] ?? 5) * 2.237 * 0.6;
-    }
-    
-    // Gust
-    const gustMs = data.gustValues[i] ?? (windSpeedMph / 2.237 * 1.5);
-    const gustMph = gustMs * 2.237;
-    
-    // Precipitation
-    let precipMm: number;
-    let precipProbability: number | null = null;
-    
-    if (data.apcpValues) {
-      precipMm = data.apcpValues[i] ?? 0;
-    } else if (data.popValues) {
-      precipProbability = data.popValues[i] ?? 0;
-      precipMm = precipProbability > 50 ? (precipProbability / 100) * 2 : 0;
-    } else {
-      precipMm = 0;
-    }
+    const windSpeedMph = inputs.windSpeedMs * 2.237;
+    const gustMph = inputs.gustMs * 2.237;
     
     // Calculate scores
     const precipScore = calcPaintPrecipitationScore(precipMm, precipProbability, rh);
@@ -3907,7 +3639,8 @@ export async function fetchNDFDPaintingData(
 
     // NDFD provides WSPD (sustained wind) instead of GUST
     // Estimate gust from sustained wind: GUST ≈ WSPD × 1.4 (typical gust factor)
-    const gustValues: number[] = wspd10mValues.map(wspd => wspd ? wspd * 1.4 : 0);
+    // A missing WSPD stays missing (it used to become a 0 m/s "calm" gust)
+    const gustValues: ValueSeries = wspd10mValues.map((_, i) => mapMissing(valueAt(wspd10mValues, i), wspd => wspd * 1.4));
 
     // Check what data we actually got
     const hasTmp = tmpValues.some(v => v !== null && v !== undefined);
@@ -3952,7 +3685,8 @@ export async function fetchMultiModelPaintingData(
     fetchHRRRPaintingData(lat, lng),
     fetchGFSPaintingData(lat, lng, 120),
     fetchNBMPaintingData(lat, lng, 72),
-    fetchNDFDPaintingData(lat, lng, 168),
+    // Not requested while NDFD_OPTION_ENABLED is false (collections disabled on the server)
+    fetchIfNdfdEnabled(() => fetchNDFDPaintingData(lat, lng, 168)),
   ]);
 
   const hrrr = hrrrResult.status === 'fulfilled' ? hrrrResult.value : [];
@@ -4062,7 +3796,8 @@ function blendPaintingModelData(
  */
 export interface PositionTimeSeriesPoint {
   timestamp: string;
-  value: number;
+  /** null when the server has no value at this time (never coerced to 0) */
+  value: number | null;
 }
 
 /**
@@ -4127,7 +3862,7 @@ export async function fetchPositionTimeSeries(
     for (let i = 0; i < responseTimestamps.length && i < values.length; i++) {
       points.push({
         timestamp: responseTimestamps[i],
-        value: values[i],
+        value: valueAt(values, i),
       });
     }
 
